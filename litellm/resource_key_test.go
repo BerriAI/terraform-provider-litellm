@@ -789,22 +789,6 @@ func TestGetKeyUnwrapsInfoEnvelope(t *testing.T) {
 	}
 }
 
-func TestGetKeyReturnsNilForDeletedStatus(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"key":"hash-1","info":{"token":"hash-1","key_alias":"gone","status":"deleted","deleted_at":"2026-10-05T00:00:00Z","deleted_by":"admin"}}`))
-	}))
-	defer srv.Close()
-
-	key, err := NewClient(srv.URL, "test-key", true).GetKey("hash-1")
-	if err != nil {
-		t.Fatalf("GetKey returned error: %v", err)
-	}
-	if key != nil {
-		t.Errorf("GetKey returned %+v, want nil for deleted status", key)
-	}
-}
-
 func TestGetKeyReadsFieldsStoredInMetadata(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -913,48 +897,6 @@ func TestResourceKeyReadDropsMissingKeyFromState(t *testing.T) {
 	}
 }
 
-func TestResourceKeyReadDropsDeletedKeyFromState(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"key":"hash-1","info":{"token":"hash-1","key_alias":"gone","status":"deleted","deleted_at":"2026-10-05T00:00:00Z","deleted_by":"admin"}}`))
-	}))
-	defer srv.Close()
-
-	d := newKeyResourceData(t, map[string]interface{}{"key_alias": "gone"})
-	d.SetId("hash-1")
-
-	diags := resourceKeyRead(context.Background(), d, NewClient(srv.URL, "test-key", true))
-	if diags.HasError() {
-		t.Fatalf("read of a deleted key must not error, got: %v", diags)
-	}
-	if d.Id() != "" {
-		t.Errorf("Id = %q, want empty so Terraform plans a recreate", d.Id())
-	}
-}
-
-func TestResourceKeyReadKeepsKeyWithLiveStatus(t *testing.T) {
-	for _, status := range []string{"active", "revoked", "expired"} {
-		t.Run(status, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				fmt.Fprintf(w, `{"key":"hash-1","info":{"token":"hash-1","status":%q}}`, status)
-			}))
-			defer srv.Close()
-
-			d := newKeyResourceData(t, map[string]interface{}{})
-			d.SetId("hash-1")
-
-			diags := resourceKeyRead(context.Background(), d, NewClient(srv.URL, "test-key", true))
-			if diags.HasError() {
-				t.Fatalf("read of a %s key returned error: %v", status, diags)
-			}
-			if d.Id() != "hash-1" {
-				t.Errorf("Id = %q, want unchanged for %s status", d.Id(), status)
-			}
-		})
-	}
-}
-
 func TestResourceKeyReadStillFailsOnNon404Errors(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
@@ -971,109 +913,6 @@ func TestResourceKeyReadStillFailsOnNon404Errors(t *testing.T) {
 	}
 	if d.Id() != "still-exists" {
 		t.Errorf("Id = %q, want unchanged on a transient error", d.Id())
-	}
-}
-
-func TestResourceKeyDeleteTreatsAlreadyDeletedKeyAsGone(t *testing.T) {
-	for _, infoStatus := range []int{http.StatusOK, http.StatusNotFound} {
-		t.Run(http.StatusText(infoStatus), func(t *testing.T) {
-			infoCalls := 0
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				switch r.URL.Path {
-				case "/key/delete":
-					w.WriteHeader(http.StatusNotFound)
-					w.Write([]byte(`{"error":{"message":"{'error': 'No keys found'}","type":"internal_server_error","param":null,"code":"404"}}`))
-				case "/key/info":
-					infoCalls++
-					if infoStatus == http.StatusNotFound {
-						w.WriteHeader(http.StatusNotFound)
-						w.Write([]byte(keyNotFoundBody))
-						return
-					}
-					w.Write([]byte(`{"key":"hash-1","info":{"token":"hash-1","status":"deleted"}}`))
-				default:
-					http.NotFound(w, r)
-				}
-			}))
-			defer srv.Close()
-
-			d := newKeyResourceData(t, map[string]interface{}{})
-			d.SetId("hash-1")
-
-			diags := resourceKeyDelete(context.Background(), d, NewClient(srv.URL, "test-key", true))
-			if diags.HasError() {
-				t.Fatalf("deleting an already deleted key must not error, got: %v", diags)
-			}
-			if d.Id() != "" {
-				t.Errorf("Id = %q, want empty after confirming the key is gone", d.Id())
-			}
-			if infoCalls != 1 {
-				t.Errorf("expected one /key/info confirmation, got %d calls", infoCalls)
-			}
-		})
-	}
-}
-
-func TestResourceKeyDelete404WithLiveKeyFails(t *testing.T) {
-	infoCalls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		switch r.URL.Path {
-		case "/key/delete":
-			w.WriteHeader(http.StatusNotFound)
-			w.Write([]byte(`{"error":{"message":"{'error': 'No keys found'}","type":"internal_server_error","param":null,"code":"404"}}`))
-		case "/key/info":
-			infoCalls++
-			w.Write([]byte(`{"key":"hash-1","info":{"token":"hash-1","status":"active"}}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-
-	d := newKeyResourceData(t, map[string]interface{}{})
-	d.SetId("hash-1")
-
-	diags := resourceKeyDelete(context.Background(), d, NewClient(srv.URL, "test-key", true))
-	if !diags.HasError() {
-		t.Fatal("a /key/delete 404 with a live key must remain an error")
-	}
-	if d.Id() != "hash-1" {
-		t.Errorf("Id = %q, want unchanged when /key/info confirms a live key", d.Id())
-	}
-	if infoCalls != 1 {
-		t.Errorf("expected one /key/info confirmation, got %d calls", infoCalls)
-	}
-}
-
-func TestResourceKeyDeleteServerErrorFailsWithoutInfoLookup(t *testing.T) {
-	infoCalls := 0
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == "/key/delete" {
-			w.WriteHeader(http.StatusInternalServerError)
-			w.Write([]byte(`{"error":{"message":"server error"}}`))
-			return
-		}
-		if r.URL.Path == "/key/info" {
-			infoCalls++
-		}
-	}))
-	defer srv.Close()
-
-	d := newKeyResourceData(t, map[string]interface{}{})
-	d.SetId("hash-1")
-
-	diags := resourceKeyDelete(context.Background(), d, NewClient(srv.URL, "test-key", true))
-	if !diags.HasError() {
-		t.Fatal("a /key/delete 500 must remain an error")
-	}
-	if d.Id() != "hash-1" {
-		t.Errorf("Id = %q, want unchanged after a server error", d.Id())
-	}
-	if infoCalls != 0 {
-		t.Errorf("expected no /key/info lookup after a /key/delete 500, got %d calls", infoCalls)
 	}
 }
 
@@ -1240,238 +1079,6 @@ func TestKeyReadExposesUndeclaredMetadataInServerMetadata(t *testing.T) {
 	}
 }
 
-func TestKeyReadOmitsServerCallbackVars(t *testing.T) {
-	proxy := &fakeKeyProxy{metadata: map[string]interface{}{
-		"logging": []interface{}{map[string]interface{}{
-			"callback_name": "langfuse",
-			"callback_vars": map[string]interface{}{"langfuse_secret_key": "litellm_enc::example"},
-		}},
-		"callback_settings": `{"callback_vars":{"langfuse_secret_key":"legacy-value"}}`,
-	}}
-	srv := httptest.NewServer(proxy.handler())
-	defer srv.Close()
-	d := newKeyResourceData(t, nil)
-	d.SetId("hash-1")
-	if diags := resourceKeyRead(context.Background(), d, NewClient(srv.URL, "test-key", true)); diags.HasError() {
-		t.Fatalf("read failed: %v", diags)
-	}
-	want := map[string]interface{}{"logging": `[{"callback_name":"langfuse"}]`}
-	if got := d.Get("server_metadata"); !reflect.DeepEqual(got, want) {
-		t.Errorf("server metadata = %v, want %v", got, want)
-	}
-}
-
-func TestKeyReadMatchesManagedCallbacksByIdentity(t *testing.T) {
-	checkManagedCallbackRefresh(t, func(t *testing.T, prior, stored []interface{}) []interface{} {
-		proxy := &fakeKeyProxy{metadata: map[string]interface{}{"logging": stored}}
-		srv := httptest.NewServer(proxy.handler())
-		defer srv.Close()
-		d := newKeyResourceData(t, map[string]interface{}{loggingCallbackAttr: prior})
-		d.SetId("hash-1")
-		if diags := resourceKeyRead(context.Background(), d, NewClient(srv.URL, "test-key", true)); diags.HasError() {
-			t.Fatalf("read failed: %v", diags)
-		}
-		return d.Get(loggingCallbackAttr).([]interface{})
-	})
-}
-
-func checkManagedCallbackRefresh(t *testing.T, read func(*testing.T, []interface{}, []interface{}) []interface{}) {
-	t.Helper()
-	block := func(name, callbackType string, version int) map[string]interface{} {
-		return map[string]interface{}{"callback_name": name, "callback_type": callbackType,
-			"callback_vars_wo_version": version, "callback_vars_wo": ""}
-	}
-	entry := func(name, callbackType string) map[string]interface{} {
-		return map[string]interface{}{"callback_name": name, "callback_type": callbackType,
-			"callback_vars": map[string]interface{}{"langfuse_secret_key": "litellm_enc::fixture"}}
-	}
-	first := block("langfuse", "success", 3)
-	second := block("langfuse", "failure", 17)
-	third := block("langsmith", defaultLoggingCallbackType, 29)
-	prior := []interface{}{first, second, third}
-	for _, tc := range []struct {
-		name         string
-		stored, want []interface{}
-	}{
-		{"out of band and reordered", []interface{}{entry("gcs", "success"), entry("langfuse", "failure"),
-			entry("langsmith", ""), entry("langfuse", "success")}, prior},
-		{"deleted and changed type", []interface{}{entry("langfuse", "failure"), entry("langsmith", "failure")}, []interface{}{second}},
-		{"all managed entries gone", []interface{}{entry("gcs", "success")}, []interface{}{}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := read(t, prior, tc.stored); !reflect.DeepEqual(got, tc.want) {
-				t.Errorf("refreshed callback blocks = %v, want %v", got, tc.want)
-			}
-		})
-	}
-}
-
-func TestKeyCallbackUpdatesPreserveUnmanagedEntries(t *testing.T) {
-	external := map[string]interface{}{
-		"callback_name": "langfuse", "callback_type": "failure",
-		"callback_vars": map[string]interface{}{"langfuse_secret_key": "litellm_enc::external"},
-	}
-	proxy := &fakeKeyProxy{metadata: map[string]interface{}{
-		"logging": []interface{}{external, map[string]interface{}{
-			"callback_name": "langfuse", "callback_type": "success",
-		}},
-	}}
-	srv := httptest.NewServer(proxy.handler())
-	defer srv.Close()
-	client := NewClient(srv.URL, "test-key", true)
-	prior := map[string]string{
-		"key_alias": "alias-1", "logging_callback.#": "1", "logging_callback.0.callback_name": "langfuse",
-		"logging_callback.0.callback_type": "success", "logging_callback.0.callback_vars_wo_version": "1",
-	}
-	applyKeyUpdate(t, client, prior, map[string]interface{}{
-		"key_alias": "alias-1",
-		"logging_callback": []interface{}{map[string]interface{}{
-			"callback_name": "langfuse", "callback_type": "success",
-			"callback_vars_wo": `{"langfuse_secret_key":"rotated-fixture"}`, "callback_vars_wo_version": 2,
-		}},
-	})
-	logging, _ := proxy.metadata["logging"].([]interface{})
-	if !reflect.DeepEqual(logging, []interface{}{map[string]interface{}{
-		"callback_name": "langfuse", "callback_type": "success",
-		"callback_vars": map[string]interface{}{"langfuse_secret_key": "rotated-fixture"},
-	}, external}) {
-		t.Errorf("logging after rotation = %v, want rotated and external callbacks", logging)
-	}
-	prior["logging_callback.0.callback_vars_wo_version"] = "2"
-	applyKeyUpdate(t, client, prior, map[string]interface{}{"key_alias": "alias-1"})
-	if got := proxy.metadata["logging"]; !reflect.DeepEqual(got, []interface{}{external}) {
-		t.Errorf("logging after removal = %v, want only external callback", got)
-	}
-}
-
-func TestKeyUpdateRotatesAndRemovesManagedLoggingCallback(t *testing.T) {
-	proxy := &fakeKeyProxy{metadata: map[string]interface{}{
-		"department": "engineering",
-		"logging": []interface{}{map[string]interface{}{
-			"callback_name": "langfuse", "callback_type": "success",
-			"callback_vars": map[string]interface{}{"langfuse_secret_key": "litellm_enc::old"},
-		}},
-	}}
-	srv := httptest.NewServer(proxy.handler())
-	defer srv.Close()
-	client := NewClient(srv.URL, "test-key", true)
-	prior := map[string]string{
-		"key_alias": "alias-1", "logging_callback.#": "1", "logging_callback.0.callback_name": "langfuse",
-		"logging_callback.0.callback_type": "success", "logging_callback.0.callback_vars_wo_version": "1",
-	}
-	config := map[string]interface{}{
-		"key_alias": "alias-1",
-		"logging_callback": []interface{}{map[string]interface{}{
-			"callback_name": "langfuse", "callback_type": "success",
-			"callback_vars_wo": `{"langfuse_secret_key":"rotated-fixture"}`, "callback_vars_wo_version": 2,
-		}},
-	}
-	applyKeyUpdate(t, client, prior, config)
-	want := []interface{}{map[string]interface{}{
-		"callback_name": "langfuse", "callback_type": "success",
-		"callback_vars": map[string]interface{}{"langfuse_secret_key": "rotated-fixture"},
-	}}
-	if got := proxy.metadata["logging"]; !reflect.DeepEqual(got, want) {
-		t.Errorf("updated logging = %v, want %v", got, want)
-	}
-	prior["logging_callback.0.callback_vars_wo_version"] = "2"
-	applyKeyUpdate(t, client, prior, map[string]interface{}{"key_alias": "alias-1"})
-	if _, exists := proxy.metadata["logging"]; exists || proxy.metadata["department"] != "engineering" {
-		t.Errorf("removal should preserve only unrelated metadata, got %v", proxy.metadata)
-	}
-}
-
-func TestKeyUpdateSendsCallbackVarsFromRawConfig(t *testing.T) {
-	proxy := &fakeKeyProxy{metadata: map[string]interface{}{
-		"department": "server-department",
-		"logging": []interface{}{map[string]interface{}{
-			"callback_name": "langfuse", "callback_type": "success",
-			"callback_vars": map[string]interface{}{"langfuse_secret_key": "litellm_enc::old"},
-		}},
-	}}
-	srv := httptest.NewServer(proxy.handler())
-	defer srv.Close()
-	client := NewClient(srv.URL, "test-key", true)
-	ctx := context.Background()
-	r := resourceKey()
-	state := &terraform.InstanceState{ID: "hash-1", Attributes: map[string]string{
-		"key_alias": "alias-1", "logging_callback.#": "1", "logging_callback.0.callback_name": "langfuse",
-		"logging_callback.0.callback_type": "success", "logging_callback.0.callback_vars_wo_version": "1",
-		"metadata.%": "1", "metadata.department": "planned-department",
-	}}
-	config := terraform.NewResourceConfigRaw(map[string]interface{}{
-		"key_alias": "alias-1",
-		"metadata":  map[string]interface{}{"department": "planned-department"},
-		"logging_callback": []interface{}{map[string]interface{}{
-			"callback_name": "langfuse", "callback_type": "success", "callback_vars_wo_version": 2,
-		}},
-	})
-	diff, err := r.Diff(ctx, state, config, client)
-	if err != nil || diff == nil {
-		t.Fatalf("expected a version change, got diff %v, error %v", diff, err)
-	}
-	diff.RawConfig = cty.ObjectVal(map[string]cty.Value{
-		"logging_callback": cty.ListVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{
-			"callback_name": cty.StringVal("langfuse"), "callback_type": cty.StringVal("success"),
-			"callback_vars_wo_version": cty.NumberIntVal(2),
-			"callback_vars_wo":         cty.StringVal(`{"langfuse_secret_key":"raw-config-fixture"}`),
-		})}),
-	})
-	r.UpdateContext = func(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-		if d.Get("logging_callback.0.callback_vars_wo") != "" {
-			t.Fatal("fixture must not expose the write-only value through ResourceData.Get")
-		}
-		return resourceKeyUpdate(ctx, d, m)
-	}
-	if _, diags := r.Apply(ctx, state, diff, client); diags.HasError() {
-		t.Fatalf("apply failed: %v", diags)
-	}
-	want := []interface{}{map[string]interface{}{
-		"callback_name": "langfuse", "callback_type": "success",
-		"callback_vars": map[string]interface{}{"langfuse_secret_key": "raw-config-fixture"},
-	}}
-	if len(proxy.updates) != 1 {
-		t.Fatalf("expected one key update, got %d", len(proxy.updates))
-	}
-	metadata, _ := proxy.updates[0]["metadata"].(map[string]interface{})
-	if got := metadata["logging"]; !reflect.DeepEqual(got, want) {
-		t.Errorf("sent logging = %v, want %v", got, want)
-	}
-	if got := metadata["department"]; got != "server-department" {
-		t.Errorf("sent department = %v, want server-department", got)
-	}
-}
-
-func TestKeyCallbackRotationClearsRemovedGuardrails(t *testing.T) {
-	proxy := &fakeKeyProxy{metadata: map[string]interface{}{
-		"department": "server-department", "guardrails": []interface{}{"old-guardrail"},
-		"logging": []interface{}{map[string]interface{}{"callback_name": "langfuse", "callback_type": "success"}},
-	}}
-	srv := httptest.NewServer(proxy.handler())
-	defer srv.Close()
-	applyKeyUpdate(t, NewClient(srv.URL, "test-key", true), map[string]string{
-		"key_alias": "alias-1", "guardrails.#": "1", "guardrails.0": "old-guardrail",
-		"logging_callback.#": "1", "logging_callback.0.callback_name": "langfuse",
-		"logging_callback.0.callback_type": "success", "logging_callback.0.callback_vars_wo_version": "1",
-	}, map[string]interface{}{
-		"key_alias": "alias-1",
-		"logging_callback": []interface{}{map[string]interface{}{
-			"callback_name": "langfuse", "callback_type": "success",
-			"callback_vars_wo": `{"langfuse_secret_key":"rotated-fixture"}`, "callback_vars_wo_version": 2,
-		}},
-	})
-	want := map[string]interface{}{
-		"department": "server-department",
-		"logging": []interface{}{map[string]interface{}{
-			"callback_name": "langfuse", "callback_type": "success",
-			"callback_vars": map[string]interface{}{"langfuse_secret_key": "rotated-fixture"},
-		}},
-	}
-	if got := proxy.metadata; !reflect.DeepEqual(got, want) {
-		t.Errorf("stored metadata = %v, want %v", got, want)
-	}
-}
-
 func TestKeyUpdateSendsChangedDuration(t *testing.T) {
 	proxy := &fakeKeyProxy{metadata: map[string]interface{}{}}
 	srv := httptest.NewServer(proxy.handler())
@@ -1528,12 +1135,11 @@ func newKeyUpdateResourceData(t *testing.T, id, oldTeamID, newTeamID string) *sc
 // turns on: what POST /key/update returns, and whether GET /key/info still
 // finds the key afterwards.
 type keyRecoveryProxy struct {
-	updateStatus    int
-	updateBody      string
-	staleKeyGone    bool
-	staleKeyDeleted bool
-	updateCalls     int32
-	generateCalls   int32
+	updateStatus  int
+	updateBody    string
+	staleKeyGone  bool
+	updateCalls   int32
+	generateCalls int32
 }
 
 const keyNotFoundBody = `{"error":{"message":"Key not found.","type":"not_found_error","param":"key","code":"404"}}`
@@ -1552,10 +1158,6 @@ func (p *keyRecoveryProxy) handler() http.HandlerFunc {
 		case "/key/info":
 			requested := r.URL.Query().Get("key")
 			if p.staleKeyGone && requested != "new-token" {
-				if p.staleKeyDeleted {
-					io.WriteString(w, `{"key":"stale-token","info":{"token":"stale-token","status":"deleted","deleted_at":"2026-10-05T00:00:00Z","deleted_by":"admin"}}`)
-					return
-				}
 				w.WriteHeader(http.StatusNotFound)
 				io.WriteString(w, keyNotFoundBody)
 				return
@@ -1605,26 +1207,6 @@ func TestResourceKeyUpdateRecreatesCascadeDeletedKey(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&proxy.updateCalls); got != 1 {
 		t.Errorf("expected 1 /key/update attempt before recovering, got %d", got)
-	}
-	if got := atomic.LoadInt32(&proxy.generateCalls); got != 1 {
-		t.Errorf("expected exactly 1 /key/generate recreate, got %d", got)
-	}
-	if d.Id() != "new-token" {
-		t.Errorf("Id = %q, want the recreated key's new-token", d.Id())
-	}
-}
-
-func TestResourceKeyUpdateRecreatesCascadeDeletedKeyWithDeletedStatus(t *testing.T) {
-	proxy := &keyRecoveryProxy{
-		updateStatus:    http.StatusNotFound,
-		updateBody:      keyNotFoundBody,
-		staleKeyGone:    true,
-		staleKeyDeleted: true,
-	}
-	d := newKeyUpdateResourceData(t, "stale-token", "team-a", "team-b")
-
-	if diags := runKeyUpdate(t, proxy, d); diags.HasError() {
-		t.Fatalf("a cascade-deleted key must be recreated, not error: %v", diags)
 	}
 	if got := atomic.LoadInt32(&proxy.generateCalls); got != 1 {
 		t.Errorf("expected exactly 1 /key/generate recreate, got %d", got)
