@@ -14,7 +14,6 @@ var managementPrefixes = map[string]bool{
 	"agent":              true,
 	"budget":             true,
 	"cache":              true,
-	"claude-code":        true,
 	"config":             true,
 	"coordination_redis": true,
 	"credentials":        true,

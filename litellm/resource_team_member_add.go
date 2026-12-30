@@ -430,7 +430,7 @@ func resourceLiteLLMTeamMemberAddDelete(d *schema.ResourceData, m interface{}) e
 		}
 		defer resp.Body.Close()
 
-		if err := handleTeamMemberDeleteResponse(resp); err != nil {
+		if err := handleResponse(resp, "deleting team member"); err != nil {
 			return err
 		}
 	}
